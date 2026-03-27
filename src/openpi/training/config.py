@@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.robocasa_policy as robocasa_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -89,6 +90,10 @@ class DataConfig:
 
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
+
+    # List of LeRobot repo ids for multi-dataset training (uses MultiLeRobotDataset).
+    # When set, repo_id is used only for norm stats output path, not for data loading.
+    repo_ids: Sequence[str] = ()
 
     # Only used for RLDS data loader (ie currently only used for DROID).
     rlds_data_dir: str | None = None
@@ -352,6 +357,55 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotRobocasaDataConfig(DataConfigFactory):
+    """Config for training on Robocasa datasets using MultiLeRobotDataset.
+
+    Supports combining multiple local LeRobot datasets (e.g. multiple tasks).
+    Uses the 'task' field from MultiLeRobotDataset for language prompts (no prompt_from_task needed).
+    """
+
+    # List of local dataset paths to combine.
+    repo_ids: Sequence[str] = ()
+    # Action key in the robocasa dataset is "action" (singular).
+    action_sequence_keys: Sequence[str] = ("action",)
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        # Repack: map robocasa LeRobot keys to the keys expected by RobocasaInputs.
+        # MultiLeRobotDataset resolves 'task' to the prompt text per sub-dataset.
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation/agentview_left": "observation.images.robot0_agentview_left",
+                        "observation/agentview_right": "observation.images.robot0_agentview_right",
+                        "observation/eye_in_hand": "observation.images.robot0_eye_in_hand",
+                        "observation/state": "observation.state",
+                        "actions": "action",
+                        "prompt": "task",
+                    }
+                )
+            ]
+        )
+
+        data_transforms = _transforms.Group(
+            inputs=[robocasa_policy.RobocasaInputs(model_type=model_config.model_type)],
+            outputs=[robocasa_policy.RobocasaOutputs()],
+        )
+
+        model_transforms = ModelTransformFactory()(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repo_ids=self.repo_ids,
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=self.action_sequence_keys,
         )
 
 
@@ -932,6 +986,49 @@ _CONFIGS = [
     ),
     #
     # Debugging configs.
+    #
+    #
+    # Robocasa fine-tuning config.
+    #
+    TrainConfig(
+        name="pi05_robocasa",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=20,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotRobocasaDataConfig(
+            # repo_id is used for norm stats path only; actual data comes from repo_ids.
+            repo_id="robocasa_combined",
+            repo_ids=[
+                "/home/huzheyuan/robocasa/datasets/v1.0/target/atomic/PickPlaceCounterToCabinet/20250811/lerobot",
+                "/home/huzheyuan/robocasa/datasets/v1.0/target/atomic/PickPlaceCounterToStove/20250818/lerobot",
+            ],
+        ),
+        batch_size=32,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=30_000,
+            decay_lr=2.5e-6,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        ema_decay=None,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+        save_interval=30_000,
+        log_interval=1,
+        num_workers=16,
+    ),
+    #
+    # Debug configs.
     #
     TrainConfig(
         name="debug",

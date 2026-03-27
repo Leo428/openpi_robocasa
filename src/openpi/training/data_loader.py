@@ -127,10 +127,32 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
+def create_multi_torch_dataset(
+    data_config: _config.DataConfig, action_horizon: int
+) -> lerobot_dataset.MultiLeRobotDataset:
+    """Create a multi-dataset for training from multiple LeRobot repos.
+
+    Uses MultiLeRobotDataset to combine datasets without data duplication.
+    The 'task' field is resolved per sub-dataset automatically.
+    """
+    if not data_config.repo_ids:
+        raise ValueError("repo_ids is empty. Cannot create multi-dataset.")
+    fps = lerobot_dataset.LeRobotDatasetMetadata(data_config.repo_ids[0]).fps
+    return lerobot_dataset.MultiLeRobotDataset(
+        list(data_config.repo_ids),
+        delta_timestamps={
+            key: [t / fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
+        },
+    )
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
     """Create a dataset for training."""
+    if data_config.repo_ids:
+        return create_multi_torch_dataset(data_config, action_horizon)
+
     repo_id = data_config.repo_id
     if repo_id is None:
         raise ValueError("Repo ID is not set. Cannot create dataset.")
